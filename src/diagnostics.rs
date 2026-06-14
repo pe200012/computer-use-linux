@@ -81,6 +81,7 @@ pub struct PlatformReport {
     pub xdg_runtime_dir: Option<String>,
     pub gnome_shell_version: Check,
     pub gnome_screenshot: Check,
+    pub spectacle: Check,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -220,8 +221,16 @@ fn capability_map(
         screenshot_backends.push("portal".to_string());
     }
     // Subprocess fallback for background/systemd contexts the DBus paths reject.
+    // KDE/Plasma prefers its native Spectacle CLI before GNOME Screenshot.
+    let prefer_spectacle = platform_prefers_spectacle(platform);
+    if prefer_spectacle && platform.spectacle.ok {
+        screenshot_backends.push("spectacle".to_string());
+    }
     if platform.gnome_screenshot.ok {
         screenshot_backends.push("gnome_screenshot".to_string());
+    }
+    if !prefer_spectacle && platform.spectacle.ok {
+        screenshot_backends.push("spectacle".to_string());
     }
 
     let mut window_backends = Vec::new();
@@ -268,6 +277,26 @@ fn capability_map(
         isolation,
         preferred,
     }
+}
+
+fn platform_prefers_spectacle(platform: &PlatformReport) -> bool {
+    [
+        platform.xdg_current_desktop.as_deref(),
+        platform.desktop_session.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(desktop_name_prefers_spectacle)
+}
+
+fn desktop_name_prefers_spectacle(value: &str) -> bool {
+    value.split([':', ';', ',']).any(|part| {
+        let normalized = part.trim().to_ascii_lowercase();
+        normalized == "kde"
+            || normalized == "plasma"
+            || normalized == "plasma.desktop"
+            || normalized.ends_with("/plasma.desktop")
+    })
 }
 
 pub fn hydrate_session_bus_env() {
@@ -525,6 +554,7 @@ fn platform_report() -> PlatformReport {
         xdg_runtime_dir: xdg_runtime_dir().map(|path| path.display().to_string()),
         gnome_shell_version: command_check("gnome-shell", &["--version"]),
         gnome_screenshot: command_check("gnome-screenshot", &["--version"]),
+        spectacle: command_check("spectacle", &["--version"]),
     }
 }
 
@@ -976,6 +1006,7 @@ mod tests {
             xdg_runtime_dir: Some("/run/user/1000".to_string()),
             gnome_shell_version: Check::ok("GNOME Shell 46.0"),
             gnome_screenshot: Check::ok("gnome-screenshot 41.0"),
+            spectacle: Check::fail("missing"),
         }
     }
 
@@ -1271,6 +1302,32 @@ mod tests {
 
         assert!(readiness.can_send_development_input);
         assert!(readiness.blockers.is_empty());
+    }
+
+    #[test]
+    fn kde_capabilities_prefer_spectacle_before_gnome_screenshot() {
+        let mut platform = platform_report();
+        platform.gnome_shell_version = Check::fail("missing");
+        platform.xdg_current_desktop = Some("KDE".to_string());
+        platform.desktop_session = Some("/usr/share/wayland-sessions/plasma.desktop".to_string());
+        platform.spectacle = Check::ok("spectacle 25.12.0");
+        let mut portals = portal_report(Check::ok("org.freedesktop.portal.RemoteDesktop"));
+        portals.screenshot = Check::ok("org.freedesktop.portal.Screenshot");
+        let accessibility = accessibility_report(Check::ok("bus"), Check::ok("true"));
+        let windowing = windowing_report(true, true);
+        let input = input_report(true);
+
+        let capabilities = capability_map(&platform, &portals, &accessibility, &windowing, &input);
+
+        assert_eq!(
+            capabilities.screenshot,
+            vec![
+                "portal".to_string(),
+                "spectacle".to_string(),
+                "gnome_screenshot".to_string()
+            ]
+        );
+        assert_eq!(capabilities.preferred.screenshot.as_deref(), Some("portal"));
     }
 
     #[test]

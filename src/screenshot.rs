@@ -8,11 +8,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs,
+    env, fs,
     io::Cursor,
     path::{Path, PathBuf},
     process::Stdio,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::process::Command;
 use zbus::{
@@ -144,13 +144,15 @@ impl ScreenshotPayloadOptions {
 }
 
 /// Environment variable forcing a single capture backend, skipping the
-/// fallback chain. Accepts `gnome-shell`, `portal`, or `gnome-screenshot`.
+/// fallback chain. Accepts `gnome-shell`, `portal`, `spectacle`, or
+/// `gnome-screenshot`.
 const SCREENSHOT_BACKEND_ENV: &str = "COMPUTER_USE_LINUX_SCREENSHOT_BACKEND";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScreenshotBackend {
     GnomeShell,
     Portal,
+    Spectacle,
     GnomeScreenshot,
 }
 
@@ -159,6 +161,7 @@ impl ScreenshotBackend {
         match value.trim().to_ascii_lowercase().as_str() {
             "gnome-shell" | "gnome_shell" | "shell" => Some(Self::GnomeShell),
             "portal" | "xdg-portal" | "xdg_portal" => Some(Self::Portal),
+            "spectacle" | "kde-spectacle" | "kde_spectacle" => Some(Self::Spectacle),
             "gnome-screenshot" | "gnome_screenshot" => Some(Self::GnomeScreenshot),
             _ => None,
         }
@@ -168,6 +171,7 @@ impl ScreenshotBackend {
         match self {
             Self::GnomeShell => capture_with_gnome_shell().await,
             Self::Portal => capture_with_portal().await,
+            Self::Spectacle => capture_with_spectacle().await,
             Self::GnomeScreenshot => capture_with_gnome_screenshot().await,
         }
     }
@@ -185,10 +189,10 @@ pub async fn capture_screenshot_raw() -> Result<RawScreenshotCapture> {
 
     // The Shell and portal DBus paths fail for background processes (systemd
     // user services, non-interactive parent shells): GNOME Shell's
-    // DBusSenderChecker rejects unknown bus names, and the portal cancels with
-    // response code 2 when there is no foreground window. `gnome-screenshot`
-    // claims an allowlisted bus name and works regardless, so it is the final
-    // fallback. See issue #20.
+    // DBusSenderChecker rejects unknown bus names, and the portal can cancel
+    // with response code 2 when there is no foreground window. Desktop-native
+    // screenshot CLIs are the final fallbacks; KDE/Plasma tries Spectacle first,
+    // while other sessions keep GNOME's CLI before Spectacle.
     let gnome_error = match capture_with_gnome_shell().await {
         Ok(capture) => return Ok(capture),
         Err(error) => error,
@@ -197,14 +201,32 @@ pub async fn capture_screenshot_raw() -> Result<RawScreenshotCapture> {
         Ok(capture) => return Ok(capture),
         Err(error) => error,
     };
-    let cli_error = match capture_with_gnome_screenshot().await {
-        Ok(capture) => return Ok(capture),
-        Err(error) => error,
+    let (spectacle_error, cli_error) = if desktop_prefers_spectacle() {
+        let spectacle_error = match capture_with_spectacle().await {
+            Ok(capture) => return Ok(capture),
+            Err(error) => error,
+        };
+        let cli_error = match capture_with_gnome_screenshot().await {
+            Ok(capture) => return Ok(capture),
+            Err(error) => error,
+        };
+        (spectacle_error, cli_error)
+    } else {
+        let cli_error = match capture_with_gnome_screenshot().await {
+            Ok(capture) => return Ok(capture),
+            Err(error) => error,
+        };
+        let spectacle_error = match capture_with_spectacle().await {
+            Ok(capture) => return Ok(capture),
+            Err(error) => error,
+        };
+        (spectacle_error, cli_error)
     };
 
     Err(anyhow!(
         "GNOME Shell screenshot failed: {gnome_error}; \
          XDG portal screenshot failed: {portal_error}; \
+         Spectacle screenshot failed: {spectacle_error}; \
          gnome-screenshot fallback failed: {cli_error}"
     ))
 }
@@ -215,12 +237,33 @@ fn forced_backend() -> Result<Option<ScreenshotBackend>> {
             ScreenshotBackend::parse(&value).map(Some).ok_or_else(|| {
                 anyhow!(
                     "{SCREENSHOT_BACKEND_ENV}={value:?} is not a recognized backend \
-                     (expected gnome-shell, portal, or gnome-screenshot)"
+                     (expected gnome-shell, portal, spectacle, or gnome-screenshot)"
                 )
             })
         }
         _ => Ok(None),
     }
+}
+
+fn desktop_prefers_spectacle() -> bool {
+    [
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION",
+    ]
+    .iter()
+    .filter_map(|key| env::var(key).ok())
+    .any(|value| desktop_name_prefers_spectacle(&value))
+}
+
+fn desktop_name_prefers_spectacle(value: &str) -> bool {
+    value.split([':', ';', ',']).any(|part| {
+        let normalized = part.trim().to_ascii_lowercase();
+        normalized == "kde"
+            || normalized == "plasma"
+            || normalized == "plasma.desktop"
+            || normalized.ends_with("/plasma.desktop")
+    })
 }
 
 pub async fn capture_screenshot() -> Result<ScreenshotCapture> {
@@ -368,6 +411,80 @@ async fn capture_with_portal() -> Result<RawScreenshotCapture> {
     let path = file_uri_to_path(&uri)?;
 
     read_png_as_capture(path, "xdg-desktop-portal", ScreenshotCleanup::Preserve).await
+}
+
+/// Upper bound on how long we wait for Spectacle before killing it. The KDE CLI
+/// is normally quick, but a hung capture must not block an MCP tool forever.
+const SPECTACLE_TIMEOUT: Duration = Duration::from_secs(20);
+
+async fn capture_with_spectacle() -> Result<RawScreenshotCapture> {
+    let path = temp_png_path("spectacle");
+    let filename = path
+        .to_str()
+        .context("temporary screenshot path is not valid UTF-8")?;
+
+    // `-i -b -n -o <file>` captures through a fresh Spectacle instance, runs in
+    // background mode, suppresses notifications, and saves directly to a PNG.
+    // The fresh instance avoids a DBus handoff that can return success without
+    // writing the requested output path when a GUI Spectacle service is present.
+    let mut child = match Command::new("spectacle")
+        .args(["-i", "-b", "-n", "-o", filename])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            cleanup_gnome_requested_path(&path);
+            return Err(error).context("failed to spawn spectacle");
+        }
+    };
+
+    let status = match tokio::time::timeout(SPECTACLE_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            cleanup_gnome_requested_path(&path);
+            return Err(error).context("failed to wait for spectacle");
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            cleanup_gnome_requested_path(&path);
+            bail!("spectacle timed out");
+        }
+    };
+
+    if !status.success() {
+        cleanup_gnome_requested_path(&path);
+        bail!("spectacle exited with {status}");
+    }
+
+    wait_for_screenshot_file(&path, SPECTACLE_TIMEOUT, "spectacle").await?;
+
+    read_png_as_capture(
+        path.clone(),
+        "spectacle",
+        ScreenshotCleanup::DeletePath(path),
+    )
+    .await
+}
+
+async fn wait_for_screenshot_file(path: &Path, timeout: Duration, source: &str) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        if fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0) {
+            return Ok(());
+        }
+
+        if start.elapsed() >= timeout {
+            bail!(
+                "{source} did not write a non-empty screenshot file at {}",
+                path.display()
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Upper bound on how long we wait for `gnome-screenshot` before killing it.
@@ -744,6 +861,10 @@ mod tests {
             ScreenshotBackend::parse("GNOME_SCREENSHOT"),
             Some(ScreenshotBackend::GnomeScreenshot)
         );
+        assert_eq!(
+            ScreenshotBackend::parse("spectacle"),
+            Some(ScreenshotBackend::Spectacle)
+        );
         assert_eq!(ScreenshotBackend::parse("nonsense"), None);
     }
 
@@ -756,6 +877,12 @@ mod tests {
             Some(ScreenshotBackend::GnomeScreenshot)
         );
 
+        std::env::set_var(SCREENSHOT_BACKEND_ENV, "spectacle");
+        assert_eq!(
+            forced_backend().unwrap(),
+            Some(ScreenshotBackend::Spectacle)
+        );
+
         std::env::set_var(SCREENSHOT_BACKEND_ENV, "   ");
         assert_eq!(forced_backend().unwrap(), None);
 
@@ -765,6 +892,16 @@ mod tests {
 
         std::env::remove_var(SCREENSHOT_BACKEND_ENV);
         assert_eq!(forced_backend().unwrap(), None);
+    }
+
+    #[test]
+    fn detects_kde_desktop_names_for_spectacle_preference() {
+        assert!(desktop_name_prefers_spectacle("KDE"));
+        assert!(desktop_name_prefers_spectacle("GNOME:KDE"));
+        assert!(desktop_name_prefers_spectacle(
+            "/usr/share/wayland-sessions/plasma.desktop"
+        ));
+        assert!(!desktop_name_prefers_spectacle("GNOME"));
     }
 
     #[test]
@@ -881,6 +1018,23 @@ mod tests {
         .unwrap();
 
         assert_eq!(capture.source, "xdg-desktop-portal");
+        assert!(path.exists());
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn waits_for_delayed_screenshot_file() {
+        let path = test_path("delayed-capture");
+        let writer_path = path.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            fs::write(writer_path, valid_png(1, 1)).unwrap();
+        });
+
+        wait_for_screenshot_file(&path, Duration::from_secs(1), "test")
+            .await
+            .unwrap();
+
         assert!(path.exists());
         let _ = fs::remove_file(path);
     }
